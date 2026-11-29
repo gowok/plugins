@@ -133,7 +133,7 @@ func TestBuildConsumerOptionsOffsetReset(t *testing.T) {
 }
 
 func TestBuildConsumerOptionsRequiresQueue(t *testing.T) {
-	_, err := buildConsumerOptions(Config{Brokers: []string{"broker:9092"}}, nil)
+	_, err := Config{Brokers: []string{"broker:9092"}}.buildConsumerOptions(nil)
 	assertKafkaErrorContains(t, err, "kafka: queue config is required")
 }
 
@@ -219,7 +219,7 @@ type tlsConfigCase struct {
 func runTLSConfigCase(t *testing.T, tt tlsConfigCase) {
 	t.Helper()
 	t.Run(tt.name, func(t *testing.T) {
-		got, err := newTLSConfig(&tt.config)
+		got, err := tt.config.newTLSConfig()
 		assertNoKafkaError(t, err)
 		if got.MinVersion != tls.VersionTLS12 || got.InsecureSkipVerify {
 			t.Fatalf("TLS config = %#v, want TLS 1.2 minimum with verification", got)
@@ -275,7 +275,7 @@ type tlsConfigErrorCase struct {
 func runTLSConfigErrorCase(t *testing.T, tt tlsConfigErrorCase) {
 	t.Helper()
 	t.Run(tt.name, func(t *testing.T) {
-		_, err := newTLSConfig(&tt.config)
+		_, err := tt.config.newTLSConfig()
 		assertKafkaErrorContains(t, err, tt.wantErr)
 	})
 }
@@ -319,11 +319,12 @@ type saslMechanismCase struct {
 func runSASLMechanismCase(t *testing.T, tt saslMechanismCase) {
 	t.Helper()
 	t.Run(tt.mechanism, func(t *testing.T) {
-		mechanism, err := newSASLMechanism(&SASLConfig{
+		saslConfig := SASLConfig{
 			Mechanism: tt.mechanism,
 			Username:  "user",
 			Password:  "pass",
-		})
+		}
+		mechanism, err := saslConfig.newSASLMechanism()
 		assertNoKafkaError(t, err)
 		if mechanism.Name() != tt.wantName {
 			t.Fatalf("mechanism name = %q, want %q", mechanism.Name(), tt.wantName)
@@ -343,7 +344,8 @@ func runSASLMechanismCase(t *testing.T, tt saslMechanismCase) {
 }
 
 func TestNewSASLMechanismNil(t *testing.T) {
-	mechanism, err := newSASLMechanism(nil)
+	var config *SASLConfig
+	mechanism, err := config.newSASLMechanism()
 	assertNoKafkaError(t, err)
 	if mechanism != nil {
 		t.Fatalf("newSASLMechanism(nil) = %v, want nil", mechanism)
@@ -351,13 +353,14 @@ func TestNewSASLMechanismNil(t *testing.T) {
 }
 
 func TestNewSASLMechanismUnsupported(t *testing.T) {
-	_, err := newSASLMechanism(&SASLConfig{Mechanism: "MD5"})
+	config := SASLConfig{Mechanism: "MD5"}
+	_, err := config.newSASLMechanism()
 	assertKafkaErrorContains(t, err, `kafka: unsupported sasl mechanism "MD5"`)
 }
 
 func newOptionsClient(t *testing.T, config Config) *kgo.Client {
 	t.Helper()
-	opts, err := buildOptions(config)
+	opts, err := config.buildOptions()
 	assertNoKafkaError(t, err)
 	client, err := kgo.NewClient(opts...)
 	assertNoKafkaError(t, err)
@@ -371,7 +374,7 @@ func newConsumerOptionsClient(
 	adapter *queueAdapter,
 ) *kgo.Client {
 	t.Helper()
-	opts, err := buildConsumerOptions(config, adapter)
+	opts, err := config.buildConsumerOptions(adapter)
 	assertNoKafkaError(t, err)
 	client, err := kgo.NewClient(opts...)
 	assertNoKafkaError(t, err)

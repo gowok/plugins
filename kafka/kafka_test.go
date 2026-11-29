@@ -38,7 +38,7 @@ func TestConfigureStartsClient(t *testing.T) {
 	if !Queue().IsEmpty() {
 		t.Fatal("producer-only Configure() exposed a queue adapter")
 	}
-	if loadConsumerClient() != nil {
+	if adapter := loadState().queue; adapter != nil && adapter.client != nil {
 		t.Fatal("producer-only Configure() started a consumer client")
 	}
 	if !gowok.Queue().IsEmpty() {

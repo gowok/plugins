@@ -23,16 +23,20 @@ const (
 )
 
 var (
-	ErrNotConfigured = errors.New("kafka: no connection available")
-	ErrNilRecord     = errors.New("kafka: record is nil")
+	ErrNotConfigured      = errors.New("kafka: no connection available")
+	ErrNilRecord          = errors.New("kafka: record is nil")
+	errEmptyProduceResult = errors.New("kafka: produce returned no result")
 )
 
+type managedState struct {
+	producer *kgo.Client
+	queue    *queueAdapter
+}
+
 var (
-	lifecycleMu     sync.Mutex
-	clientMu        sync.RWMutex
-	current         *kgo.Client
-	currentConsumer *kgo.Client
-	currentQueue    *queueAdapter
+	lifecycleMu sync.Mutex
+	stateMu     sync.RWMutex
+	state       managedState
 )
 
 type ConfigureInput struct {
@@ -56,7 +60,7 @@ func Configure(input *ConfigureInput) func(context.Context) {
 }
 
 func Client() some.Some[*kgo.Client] {
-	client := loadClient()
+	client := loadState().producer
 	if client == nil {
 		return some.Empty[*kgo.Client]()
 	}
@@ -64,11 +68,42 @@ func Client() some.Some[*kgo.Client] {
 }
 
 func Queue() some.Some[queue.Queue] {
-	adapter := loadCurrentQueue()
+	adapter := loadState().queue
 	if adapter == nil {
 		return some.Empty[queue.Queue]()
 	}
 	return some.Of[queue.Queue](adapter)
+}
+
+func Produce(ctx context.Context, record *kgo.Record) (kgo.ProduceResult, error) {
+	if err := ctx.Err(); err != nil {
+		return kgo.ProduceResult{}, err
+	}
+	if record == nil {
+		return kgo.ProduceResult{}, ErrNilRecord
+	}
+
+	client := loadState().producer
+	if client == nil {
+		return kgo.ProduceResult{}, ErrNotConfigured
+	}
+	results := client.ProduceSync(ctx, record)
+	if len(results) == 0 {
+		return kgo.ProduceResult{}, errEmptyProduceResult
+	}
+	return results[0], nil
+}
+
+func Flush(ctx context.Context) error {
+	client := loadState().producer
+	if client == nil {
+		return ErrNotConfigured
+	}
+	return client.Flush(ctx)
+}
+
+func Ping(ctx context.Context) error {
+	return pingManagedClient(ctx, loadState().producer)
 }
 
 func Close(ctx context.Context) error {
@@ -93,7 +128,7 @@ func configureLocked(ctx context.Context) error {
 		return err
 	}
 
-	opts, err := buildOptions(config)
+	opts, err := config.buildOptions()
 	if err != nil {
 		return err
 	}
@@ -112,14 +147,12 @@ func configureLocked(ctx context.Context) error {
 		return err
 	}
 
-	clientMu.Lock()
-	current = candidate
-	currentQueue = candidateQueue
-	currentConsumer = nil
-	if candidateQueue != nil {
-		currentConsumer = candidateQueue.client
+	stateMu.Lock()
+	state = managedState{
+		producer: candidate,
+		queue:    candidateQueue,
 	}
-	clientMu.Unlock()
+	stateMu.Unlock()
 
 	gowok.Health.Add(plugin, healthFunc())
 	return nil
@@ -138,7 +171,7 @@ func configureQueueCandidate(
 	if err != nil {
 		return nil, err
 	}
-	consumerOpts, err := buildConsumerOptions(config, adapter)
+	consumerOpts, err := config.buildConsumerOptions(adapter)
 	if err != nil {
 		return nil, err
 	}
@@ -156,72 +189,52 @@ func configureQueueCandidate(
 }
 
 func closeClientLocked(ctx context.Context) error {
-	producer, consumer, adapter := detachClients()
+	detached := detachState()
 
 	var queueErr error
-	if adapter != nil {
-		queueErr = adapter.Close(ctx)
+	if detached.queue != nil {
+		queueErr = detached.queue.Close(ctx)
 	}
-	if consumer != nil && adapter == nil {
-		consumer.Close()
-	}
-	if producer == nil {
+	if detached.producer == nil {
 		return queueErr
 	}
 
 	flushCtx, cancel := context.WithTimeout(ctx, closeFlushTimeout)
-	flushErr := producer.Flush(flushCtx)
+	flushErr := detached.producer.Flush(flushCtx)
 	cancel()
 
 	var abortErr error
 	if flushErr != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), closeAbortTimeout)
-		abortErr = producer.AbortBufferedRecords(cleanupCtx)
+		abortErr = detached.producer.AbortBufferedRecords(cleanupCtx)
 		cleanupCancel()
 	}
-	producer.Close()
+	detached.producer.Close()
 	return errors.Join(queueErr, flushErr, abortErr)
 }
 
-func detachClients() (*kgo.Client, *kgo.Client, *queueAdapter) {
-	clientMu.Lock()
-	defer clientMu.Unlock()
+func detachState() managedState {
+	stateMu.Lock()
+	defer stateMu.Unlock()
 
-	producer := current
-	consumer := currentConsumer
-	adapter := currentQueue
-	current = nil
-	currentConsumer = nil
-	currentQueue = nil
-	return producer, consumer, adapter
+	detached := state
+	state = managedState{}
+	return detached
 }
 
 func clearCurrentQueue(adapter *queueAdapter) {
-	clientMu.Lock()
-	defer clientMu.Unlock()
+	stateMu.Lock()
+	defer stateMu.Unlock()
 
-	if currentQueue == adapter {
-		currentQueue = nil
-		currentConsumer = nil
+	if state.queue == adapter {
+		state.queue = nil
 	}
 }
 
-func loadClient() *kgo.Client {
-	clientMu.RLock()
-	defer clientMu.RUnlock()
-	return current
-}
-
-func loadConsumerClient() *kgo.Client {
-	clientMu.RLock()
-	defer clientMu.RUnlock()
-	return currentConsumer
-}
-
-func loadCurrentQueue() *queueAdapter {
-	clientMu.RLock()
-	defer clientMu.RUnlock()
-	return currentQueue
+func loadState() managedState {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return state
 }
 
 func pingManagedClient(ctx context.Context, client *kgo.Client) error {
@@ -241,12 +254,12 @@ func logConfigureError(err error) {
 func healthFunc() func() any {
 	return func() any {
 		ctx := context.Background()
-		producerErr := pingManagedClient(ctx, loadClient())
-		consumer := loadConsumerClient()
+		managed := loadState()
+		producerErr := pingManagedClient(ctx, managed.producer)
 
 		var consumerErr error
-		if consumer != nil {
-			consumerErr = pingManagedClient(ctx, consumer)
+		if managed.queue != nil {
+			consumerErr = pingManagedClient(ctx, managed.queue.client)
 		}
 		if err := errors.Join(producerErr, consumerErr); err != nil {
 			return ngamux.Map{"status": "DOWN"}

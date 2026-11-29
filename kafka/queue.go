@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,29 +30,18 @@ type queuePartition struct {
 	partition int32
 }
 
-type receiptData struct {
-	nonce       string
-	topic       string
-	partition   int32
-	offset      int64
-	leaderEpoch int32
-	deliveryID  uint64
-}
-
 type queueReceipt struct {
-	encoded     string
+	receipt     string
 	partition   queuePartition
 	offset      int64
 	leaderEpoch int32
-	deliveryID  uint64
-	generation  uint64
+	state       *partitionState
 	acked       bool
 }
 
 type partitionState struct {
-	generation uint64
-	receipts   []*queueReceipt
-	frontier   int
+	receipts []*queueReceipt
+	frontier int
 }
 
 type queueDelivery struct {
@@ -69,7 +57,7 @@ type queueCommit struct {
 }
 
 type queueAdapter struct {
-	mu sync.Mutex
+	stateMu sync.Mutex
 
 	producer *kgo.Client
 	client   *kgo.Client
@@ -78,9 +66,7 @@ type queueAdapter struct {
 
 	receipts       map[string]*queueReceipt
 	partitions     map[queuePartition]*partitionState
-	generations    map[queuePartition]uint64
 	nextDeliveryID uint64
-	nextGeneration uint64
 	closed         bool
 	closeErr       error
 	done           chan struct{}
@@ -110,21 +96,20 @@ func newQueueAdapter(config QueueConfig, producer *kgo.Client) (*queueAdapter, e
 	}
 
 	return &queueAdapter{
-		producer:    producer,
-		nonce:       base64.RawURLEncoding.EncodeToString(nonceBytes),
-		channels:    channels,
-		receipts:    make(map[string]*queueReceipt),
-		partitions:  make(map[queuePartition]*partitionState),
-		generations: make(map[queuePartition]uint64),
-		done:        make(chan struct{}),
-		closedDone:  make(chan struct{}),
+		producer:   producer,
+		nonce:      base64.RawURLEncoding.EncodeToString(nonceBytes),
+		channels:   channels,
+		receipts:   make(map[string]*queueReceipt),
+		partitions: make(map[queuePartition]*partitionState),
+		done:       make(chan struct{}),
+		closedDone: make(chan struct{}),
 	}, nil
 }
 
 func (q *queueAdapter) start(client *kgo.Client) {
-	q.mu.Lock()
+	q.stateMu.Lock()
 	if q.closed || q.client != nil {
-		q.mu.Unlock()
+		q.stateMu.Unlock()
 		return
 	}
 
@@ -133,7 +118,7 @@ func (q *queueAdapter) start(client *kgo.Client) {
 	q.cancel = cancel
 	q.client = client
 	q.pollDone = make(chan struct{})
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 
 	go q.poll(client, ctx)
 }
@@ -142,14 +127,13 @@ func (q *queueAdapter) Enqueue(ctx context.Context, topic string, message queue.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !q.hasTopic(topic) {
+	q.stateMu.Lock()
+	_, known := q.channels[topic]
+	closed := q.closed
+	q.stateMu.Unlock()
+	if !known {
 		return ErrUnknownTopic
 	}
-
-	q.mu.Lock()
-	closed := q.closed
-	producer := q.producer
-	q.mu.Unlock()
 	if closed {
 		return queue.ErrClosed
 	}
@@ -168,7 +152,7 @@ func (q *queueAdapter) Enqueue(ctx context.Context, topic string, message queue.
 		record.Key = []byte(message.ID)
 	}
 
-	results := producer.ProduceSync(ctx, record)
+	results := q.producer.ProduceSync(ctx, record)
 	if len(results) == 0 {
 		return errEmptyProduceResult
 	}
@@ -180,12 +164,12 @@ func (q *queueAdapter) Receive(ctx context.Context, topic string) (queue.Deliver
 		return queue.Delivery{}, err
 	}
 
-	q.mu.Lock()
+	q.stateMu.Lock()
 	channel, known := q.channels[topic]
 	closed := q.closed
 	done := q.done
 	pollDone := q.pollDone
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 	if !known {
 		return queue.Delivery{}, ErrUnknownTopic
 	}
@@ -213,10 +197,6 @@ func (q *queueAdapter) Ack(ctx context.Context, receipt string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, ok := q.decodeReceipt(receipt); !ok {
-		return queue.ErrUnknownReceipt
-	}
-
 	q.commitMu.Lock()
 	defer q.commitMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -252,14 +232,10 @@ func (q *queueAdapter) Nack(ctx context.Context, receipt string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, ok := q.decodeReceipt(receipt); !ok {
-		return queue.ErrUnknownReceipt
-	}
-
-	q.mu.Lock()
+	q.stateMu.Lock()
 	_, ok := q.receipts[receipt]
 	closed := q.closed
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 	if closed || !ok {
 		return queue.ErrUnknownReceipt
 	}
@@ -267,10 +243,10 @@ func (q *queueAdapter) Nack(ctx context.Context, receipt string) error {
 }
 
 func (q *queueAdapter) Close(ctx context.Context) error {
-	q.mu.Lock()
+	q.stateMu.Lock()
 	if q.closed {
 		done := q.closedDone
-		q.mu.Unlock()
+		q.stateMu.Unlock()
 		if err := waitForSignal(ctx, done); err != nil {
 			return err
 		}
@@ -282,7 +258,7 @@ func (q *queueAdapter) Close(ctx context.Context) error {
 	cancel := q.cancel
 	client := q.client
 	pollDone := q.pollDone
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -292,10 +268,10 @@ func (q *queueAdapter) Close(ctx context.Context) error {
 	err := q.shutdown(ctx, client, pollDone)
 	q.clearState()
 
-	q.mu.Lock()
+	q.stateMu.Lock()
 	q.closeErr = err
 	close(q.closedDone)
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 	return err
 }
 
@@ -322,15 +298,13 @@ func (q *queueAdapter) poll(client *kgo.Client, ctx context.Context) {
 }
 
 func (q *queueAdapter) dispatch(ctx context.Context, fetches kgo.Fetches) {
-	for _, fetch := range fetches {
-		for _, topic := range fetch.Topics {
-			for _, partition := range topic.Partitions {
-				if !q.dispatchRecords(ctx, partition.Records) {
-					return
-				}
-			}
+	stopped := false
+	fetches.EachPartition(func(partition kgo.FetchTopicPartition) {
+		if stopped {
+			return
 		}
-	}
+		stopped = !q.dispatchRecords(ctx, partition.Records)
+	})
 }
 
 func (q *queueAdapter) dispatchRecords(ctx context.Context, records []*kgo.Record) bool {
@@ -352,15 +326,15 @@ func (q *queueAdapter) dispatchRecords(ctx context.Context, records []*kgo.Recor
 func (q *queueAdapter) track(ctx context.Context, record *kgo.Record) (queueDelivery, bool) {
 	q.commitMu.Lock()
 	defer q.commitMu.Unlock()
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 
 	if q.closed || ctx.Err() != nil {
 		return queueDelivery{}, false
 	}
 	key := queuePartition{topic: record.Topic, partition: record.Partition}
-	generation, assigned := q.generations[key]
-	if !assigned {
+	state := q.partitions[key]
+	if state == nil {
 		return queueDelivery{}, false
 	}
 	if _, known := q.channels[record.Topic]; !known {
@@ -368,33 +342,16 @@ func (q *queueAdapter) track(ctx context.Context, record *kgo.Record) (queueDeli
 	}
 
 	q.nextDeliveryID++
-	data := receiptData{
-		nonce:       q.nonce,
-		topic:       record.Topic,
-		partition:   record.Partition,
-		offset:      record.Offset,
-		leaderEpoch: record.LeaderEpoch,
-		deliveryID:  q.nextDeliveryID,
-	}
-	encoded := encodeReceipt(data)
+	receipt := q.nonce + ":" + strconv.FormatUint(q.nextDeliveryID, 10)
 	item := &queueReceipt{
-		encoded:     encoded,
+		receipt:     receipt,
 		partition:   key,
 		offset:      record.Offset,
 		leaderEpoch: record.LeaderEpoch,
-		deliveryID:  data.deliveryID,
-		generation:  generation,
-	}
-	state := q.partitions[key]
-	if state == nil || state.generation != generation {
-		state = &partitionState{
-			generation: generation,
-			receipts:   make([]*queueReceipt, 0),
-		}
-		q.partitions[key] = state
+		state:       state,
 	}
 	state.receipts = append(state.receipts, item)
-	q.receipts[encoded] = item
+	q.receipts[receipt] = item
 
 	return queueDelivery{
 		message: queue.Message{
@@ -403,7 +360,7 @@ func (q *queueAdapter) track(ctx context.Context, record *kgo.Record) (queueDeli
 			Headers:   headerMap(record.Headers),
 			CreatedAt: record.Timestamp,
 		},
-		receipt: encoded,
+		receipt: receipt,
 	}, true
 }
 
@@ -434,21 +391,20 @@ func (q *queueAdapter) onPartitionsLost(
 func (q *queueAdapter) assignPartitions(partitions []queuePartition) {
 	q.commitMu.Lock()
 	defer q.commitMu.Unlock()
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 
 	for _, partition := range partitions {
 		q.invalidatePartitionLocked(partition)
-		q.nextGeneration++
-		q.generations[partition] = q.nextGeneration
+		q.partitions[partition] = &partitionState{receipts: make([]*queueReceipt, 0)}
 	}
 }
 
 func (q *queueAdapter) invalidatePartitions(partitions []queuePartition) {
 	q.commitMu.Lock()
 	defer q.commitMu.Unlock()
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 
 	// Removing receipts makes already-buffered deliveries stale; Receive drops them.
 	for _, partition := range partitions {
@@ -459,38 +415,32 @@ func (q *queueAdapter) invalidatePartitions(partitions []queuePartition) {
 func (q *queueAdapter) invalidatePartitionLocked(partition queuePartition) {
 	state := q.partitions[partition]
 	if state == nil {
-		delete(q.generations, partition)
 		return
 	}
 
 	for _, receipt := range state.receipts {
-		delete(q.receipts, receipt.encoded)
+		delete(q.receipts, receipt.receipt)
 	}
 	delete(q.partitions, partition)
-	delete(q.generations, partition)
 }
 
-func (q *queueAdapter) markAcknowledged(encoded string) ([]queueCommit, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (q *queueAdapter) markAcknowledged(receipt string) ([]queueCommit, bool) {
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 
 	if q.closed {
 		return nil, false
 	}
-	receipt, ok := q.receipts[encoded]
+	item, ok := q.receipts[receipt]
 	if !ok {
 		return nil, false
 	}
-	generation, assigned := q.generations[receipt.partition]
-	if !assigned || generation != receipt.generation {
-		return nil, false
-	}
-	state := q.partitions[receipt.partition]
-	if state == nil {
+	state := q.partitions[item.partition]
+	if state != item.state {
 		return nil, false
 	}
 
-	receipt.acked = true
+	item.acked = true
 	for state.frontier < len(state.receipts) && state.receipts[state.frontier].acked {
 		state.frontier++
 	}
@@ -521,8 +471,8 @@ func (q *queueAdapter) commitTargetsLocked() []queueCommit {
 }
 
 func (q *queueAdapter) removeCommitted(targets []queueCommit) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 
 	for _, target := range targets {
 		state := q.partitions[target.partition]
@@ -532,49 +482,12 @@ func (q *queueAdapter) removeCommitted(targets []queueCommit) {
 
 		committed := state.receipts[:target.count]
 		for _, receipt := range committed {
-			delete(q.receipts, receipt.encoded)
+			delete(q.receipts, receipt.receipt)
 		}
 		clear(committed)
 		state.receipts = state.receipts[target.count:]
 		state.frontier = 0
 	}
-}
-
-func (q *queueAdapter) decodeReceipt(encoded string) (receiptData, bool) {
-	parts := strings.Split(encoded, ":")
-	if len(parts) != 6 || parts[0] != q.nonce {
-		return receiptData{}, false
-	}
-
-	topicBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return receiptData{}, false
-	}
-	partition, err := strconv.ParseInt(parts[2], 10, 32)
-	if err != nil {
-		return receiptData{}, false
-	}
-	offset, err := strconv.ParseInt(parts[3], 10, 64)
-	if err != nil {
-		return receiptData{}, false
-	}
-	leaderEpoch, err := strconv.ParseInt(parts[4], 10, 32)
-	if err != nil {
-		return receiptData{}, false
-	}
-	deliveryID, err := strconv.ParseUint(parts[5], 10, 64)
-	if err != nil || deliveryID == 0 {
-		return receiptData{}, false
-	}
-
-	return receiptData{
-		nonce:       q.nonce,
-		topic:       string(topicBytes),
-		partition:   int32(partition),
-		offset:      offset,
-		leaderEpoch: int32(leaderEpoch),
-		deliveryID:  deliveryID,
-	}, true
 }
 
 func (q *queueAdapter) shutdown(ctx context.Context, client *kgo.Client, pollDone <-chan struct{}) error {
@@ -596,34 +509,25 @@ func (q *queueAdapter) shutdown(ctx context.Context, client *kgo.Client, pollDon
 }
 
 func (q *queueAdapter) clearState() {
-	q.mu.Lock()
+	q.stateMu.Lock()
 	q.receipts = make(map[string]*queueReceipt)
 	q.partitions = make(map[queuePartition]*partitionState)
-	q.generations = make(map[queuePartition]uint64)
 	q.nextDeliveryID = 0
-	q.nextGeneration = 0
 
 	channels := make([]chan queueDelivery, 0, len(q.channels))
 	for _, channel := range q.channels {
 		channels = append(channels, channel)
 	}
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 
 	for _, channel := range channels {
 		drainDeliveryChannel(channel)
 	}
 }
 
-func (q *queueAdapter) hasTopic(topic string) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	_, ok := q.channels[topic]
-	return ok
-}
-
 func (q *queueAdapter) validDelivery(receipt string) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 	if q.closed {
 		return false
 	}
@@ -632,16 +536,16 @@ func (q *queueAdapter) validDelivery(receipt string) bool {
 }
 
 func (q *queueAdapter) isClosed() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 	return q.closed
 }
 
 func (q *queueAdapter) stoppedError() error {
-	q.mu.Lock()
+	q.stateMu.Lock()
 	closed := q.closed
 	err := q.pollErr
-	q.mu.Unlock()
+	q.stateMu.Unlock()
 	if closed {
 		return queue.ErrClosed
 	}
@@ -652,32 +556,17 @@ func (q *queueAdapter) stoppedError() error {
 }
 
 func (q *queueAdapter) setPollErr(err error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 	if !q.closed {
 		q.pollErr = err
 	}
 }
 
 func (q *queueAdapter) closeResult() error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	q.stateMu.Lock()
+	defer q.stateMu.Unlock()
 	return q.closeErr
-}
-
-func encodeReceipt(data receiptData) string {
-	topic := base64.RawURLEncoding.EncodeToString([]byte(data.topic))
-	return strings.Join(
-		[]string{
-			data.nonce,
-			topic,
-			strconv.FormatInt(int64(data.partition), 10),
-			strconv.FormatInt(data.offset, 10),
-			strconv.FormatInt(int64(data.leaderEpoch), 10),
-			strconv.FormatUint(data.deliveryID, 10),
-		},
-		":",
-	)
 }
 
 func headerMap(headers []kgo.RecordHeader) map[string]string {

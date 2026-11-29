@@ -169,7 +169,7 @@ func TestValidateQueueConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assertKafkaErrorContains(t, validateQueueConfig(tt.config), tt.wantErr)
+			assertKafkaErrorContains(t, tt.config.validateQueueConfig(), tt.wantErr)
 		})
 	}
 }

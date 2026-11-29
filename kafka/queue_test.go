@@ -249,14 +249,75 @@ func TestQueueAckCommitsContiguousPrefix(t *testing.T) {
 	}
 
 	assertNoKafkaError(t, q.Ack(kafkaTestContext(t), deliveries[2].Receipt))
-	assertQueueCommitMissing(t, cluster, group, queueTestTopic)
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 0)
 
 	assertNoKafkaError(t, q.Ack(kafkaTestContext(t), deliveries[0].Receipt))
-	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 1)
 
 	assertNoKafkaError(t, q.Ack(kafkaTestContext(t), deliveries[1].Receipt))
-	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 3)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 3)
 	assertKafkaErrorIs(t, q.Ack(kafkaTestContext(t), deliveries[0].Receipt), queue.ErrUnknownReceipt)
+}
+
+func TestQueueMultiPartitionAckAndRebalance(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, queueTestTopic))
+	assertNoKafkaError(t, err)
+	t.Cleanup(cluster.Close)
+
+	const group = "orders-multi-partition"
+	q, adapter, _ := setupKafkaQueueWithAssignments(t, cluster, group, 2, queueTestTopic)
+	producer, err := kgo.NewClient(
+		kgo.SeedBrokers(cluster.ListenAddrs()...),
+		kgo.RecordPartitioner(kgo.ManualPartitioner()),
+	)
+	assertNoKafkaError(t, err)
+	t.Cleanup(producer.Close)
+	ctx := kafkaTestContext(t)
+	var deliveries [2][3]queue.Delivery
+	for partition := range deliveries {
+		for index := range deliveries[partition] {
+			id := fmt.Sprintf("partition-%d-message-%d", partition, index)
+			results := producer.ProduceSync(ctx, &kgo.Record{
+				Topic:     queueTestTopic,
+				Partition: int32(partition),
+				Key:       []byte(id),
+				Value:     []byte(id),
+			})
+			if len(results) == 0 {
+				t.Fatal("ProduceSync() returned no result")
+			}
+			assertNoKafkaError(t, results[0].Err)
+			delivery, err := q.Receive(ctx, queueTestTopic)
+			assertNoKafkaError(t, err)
+			if delivery.Message.ID != id {
+				t.Fatalf("message ID = %q, want %q", delivery.Message.ID, id)
+			}
+			deliveries[partition][index] = delivery
+		}
+	}
+
+	assertNoKafkaError(t, q.Ack(ctx, deliveries[1][2].Receipt))
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 0)
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 1)
+
+	assertNoKafkaError(t, q.Ack(ctx, deliveries[0][0].Receipt))
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 1)
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 1)
+
+	assertNoKafkaError(t, q.Ack(ctx, deliveries[1][0].Receipt))
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 1)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1, 1)
+
+	assertNoKafkaError(t, q.Ack(ctx, deliveries[0][1].Receipt))
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 2)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1, 1)
+
+	assignment := map[string][]int32{queueTestTopic: {1}}
+	adapter.onPartitionsRevoked(ctx, adapter.client, assignment)
+	assertKafkaErrorIs(t, q.Ack(ctx, deliveries[1][1].Receipt), queue.ErrUnknownReceipt)
+	adapter.onPartitionsAssigned(ctx, adapter.client, assignment)
+	assertKafkaErrorIs(t, q.Ack(ctx, deliveries[1][1].Receipt), queue.ErrUnknownReceipt)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1, 1)
 }
 
 func TestQueueCommitFailureLeavesReceiptRetryable(t *testing.T) {
@@ -280,11 +341,11 @@ func TestQueueCommitFailureLeavesReceiptRetryable(t *testing.T) {
 	err = q.Ack(kafkaTestContext(t), delivery.Receipt)
 	assertKafkaErrorContains(t, err, "kafka: commit queue offsets")
 	assertKafkaErrorIs(t, err, kerr.PolicyViolation)
-	assertQueueCommitMissing(t, cluster, group, queueTestTopic)
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 0)
 
 	fault.Remove()
 	assertNoKafkaError(t, q.Ack(kafkaTestContext(t), delivery.Receipt))
-	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 1)
 }
 
 func TestQueueNackLeavesDeliveryUncommitted(t *testing.T) {
@@ -299,7 +360,7 @@ func TestQueueNackLeavesDeliveryUncommitted(t *testing.T) {
 	assertNoKafkaError(t, err)
 
 	assertKafkaErrorIs(t, q.Nack(kafkaTestContext(t), delivery.Receipt), ErrNackUnsupported)
-	assertQueueCommitMissing(t, cluster, group, queueTestTopic)
+	assertQueueCommitMissing(t, cluster, group, queueTestTopic, 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -307,7 +368,7 @@ func TestQueueNackLeavesDeliveryUncommitted(t *testing.T) {
 	assertKafkaErrorIs(t, err, context.DeadlineExceeded)
 
 	assertNoKafkaError(t, q.Ack(kafkaTestContext(t), delivery.Receipt))
-	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 1)
+	assertQueueCommitOffset(t, cluster, group, queueTestTopic, 0, 1)
 }
 
 func TestQueueRejectsUnknownAndRevokedReceipts(t *testing.T) {
@@ -537,6 +598,17 @@ func setupKafkaQueue(
 	topics ...string,
 ) (queue.Queue, *queueAdapter, *kgo.Client) {
 	t.Helper()
+	return setupKafkaQueueWithAssignments(t, cluster, group, len(topics), topics...)
+}
+
+func setupKafkaQueueWithAssignments(
+	t *testing.T,
+	cluster *kfake.Cluster,
+	group string,
+	assignmentCount int,
+	topics ...string,
+) (queue.Queue, *queueAdapter, *kgo.Client) {
+	t.Helper()
 	isolateKafkaState(t)
 	config := enabledKafkaConfig(cluster.ListenAddrs()...)
 	config["queue"] = map[string]any{
@@ -555,45 +627,45 @@ func setupKafkaQueue(
 		t.Fatalf("Queue() returned %T, want *queueAdapter", q)
 	}
 	_, err := cluster.WaitGroupInfo(kafkaTestContext(t), group, func(info *kfake.GroupInfo) bool {
-		return queueGroupAssigned(info, len(topics))
+		return queueGroupAssigned(info, assignmentCount)
 	})
 	assertNoKafkaError(t, err)
 	return q, adapter, requireKafkaClient(t)
 }
 
-func queueGroupAssigned(info *kfake.GroupInfo, topicCount int) bool {
+func queueGroupAssigned(info *kfake.GroupInfo, assignmentCount int) bool {
 	if info == nil {
 		return false
 	}
 	if info.State != "Stable" || len(info.Members) != 1 {
 		return false
 	}
-	return info.NumAssigned() == topicCount
+	return info.NumAssigned() == assignmentCount
 }
 
-func assertQueueCommitMissing(t *testing.T, cluster *kfake.Cluster, group, topic string) {
+func assertQueueCommitMissing(t *testing.T, cluster *kfake.Cluster, group, topic string, partition int32) {
 	t.Helper()
-	if offset, ok := queueCommitOffset(cluster, group, topic); ok {
-		t.Fatalf("committed offset = %d, want no commit", offset)
+	if offset, ok := queueCommitOffset(cluster, group, topic, partition); ok {
+		t.Fatalf("committed offset for %s[%d] = %d, want no commit", topic, partition, offset)
 	}
 }
 
-func assertQueueCommitOffset(t *testing.T, cluster *kfake.Cluster, group, topic string, want int64) {
+func assertQueueCommitOffset(t *testing.T, cluster *kfake.Cluster, group, topic string, partition int32, want int64) {
 	t.Helper()
-	got, ok := queueCommitOffset(cluster, group, topic)
+	got, ok := queueCommitOffset(cluster, group, topic, partition)
 	if !ok {
-		t.Fatalf("group %q has no commit for topic %q", group, topic)
+		t.Fatalf("group %q has no commit for %s[%d]", group, topic, partition)
 	}
 	if got != want {
-		t.Fatalf("committed offset = %d, want %d", got, want)
+		t.Fatalf("committed offset for %s[%d] = %d, want %d", topic, partition, got, want)
 	}
 }
 
-func queueCommitOffset(cluster *kfake.Cluster, group, topic string) (int64, bool) {
+func queueCommitOffset(cluster *kfake.Cluster, group, topic string, partition int32) (int64, bool) {
 	info := cluster.GroupInfo(group)
 	if info == nil {
 		return 0, false
 	}
-	commit, ok := info.Commits[topic][0]
+	commit, ok := info.Commits[topic][partition]
 	return commit.Offset, ok
 }
