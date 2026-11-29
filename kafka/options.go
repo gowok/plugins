@@ -17,20 +17,61 @@ import (
 const maxBufferedBytes = 64 << 20
 
 func buildOptions(config Config) ([]kgo.Opt, error) {
-	clientID := config.ClientID
-	if clientID == "" {
-		clientID = defaultClientID
+	opts, err := connectionOptions(config, kafkaClientID(config))
+	if err != nil {
+		return nil, err
 	}
 
+	opts = append(
+		opts,
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.ProduceRequestTimeout(5*time.Second),
+		kgo.RecordDeliveryTimeout(30*time.Second),
+		kgo.ProducerLinger(5*time.Millisecond),
+		kgo.MaxBufferedBytes(maxBufferedBytes),
+	)
+	return opts, nil
+}
+
+func buildConsumerOptions(config Config, adapter *queueAdapter) ([]kgo.Opt, error) {
+	if config.Queue == nil {
+		return nil, errors.New("kafka: queue config is required")
+	}
+
+	opts, err := connectionOptions(config, kafkaClientID(config)+"-queue")
+	if err != nil {
+		return nil, err
+	}
+
+	resetOffset := kgo.NewOffset().AtStart()
+	if config.Queue.OffsetReset == "latest" {
+		resetOffset = kgo.NewOffset().AtEnd()
+	}
+	opts = append(
+		opts,
+		kgo.ConsumerGroup(config.Queue.GroupID),
+		kgo.ConsumeTopics(config.Queue.Topics...),
+		kgo.DisableAutoCommit(),
+		kgo.ConsumeResetOffset(resetOffset),
+		kgo.OnPartitionsAssigned(adapter.onPartitionsAssigned),
+		kgo.OnPartitionsRevoked(adapter.onPartitionsRevoked),
+		kgo.OnPartitionsLost(adapter.onPartitionsLost),
+	)
+	return opts, nil
+}
+
+func kafkaClientID(config Config) string {
+	if config.ClientID != "" {
+		return config.ClientID
+	}
+	return defaultClientID
+}
+
+func connectionOptions(config Config, clientID string) ([]kgo.Opt, error) {
 	opts := []kgo.Opt{
 		kgo.SeedBrokers(config.Brokers...),
 		kgo.ClientID(clientID),
-		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.DialTimeout(5 * time.Second),
-		kgo.ProduceRequestTimeout(5 * time.Second),
-		kgo.RecordDeliveryTimeout(30 * time.Second),
-		kgo.ProducerLinger(5 * time.Millisecond),
-		kgo.MaxBufferedBytes(maxBufferedBytes),
 	}
 	if config.TLS != nil {
 		tlsConfig, err := newTLSConfig(config.TLS)

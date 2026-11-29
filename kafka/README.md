@@ -1,8 +1,9 @@
 # `kafka`
 
-Producer-first Kafka plugin built on Franz-Go. It manages one native client,
-validates and pings it during startup, exposes synchronous production, and
-registers a bounded health check.
+Producer-first Kafka plugin built on Franz-Go. It manages a producer and an
+optional queue consumer, validates and pings each client during startup,
+exposes synchronous production, and registers a bounded health check. Queue
+binding into Gowok is always explicit.
 
 ## Installation
 
@@ -43,6 +44,13 @@ kafka:
     mechanism: SCRAM-SHA-256  # PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512
     username: orders-producer
     password: <secret>
+  queue:                     # optional; enables the queue adapter
+    group_id: orders-workers
+    topics:
+      - orders
+      - payments
+    offset_reset: earliest   # earliest (default) or latest
+    buffer_per_topic: 64     # zero uses 64
 ```
 
 Do not commit SASL credentials. Inject them from your deployment's secret
@@ -101,6 +109,74 @@ Transport/setup errors are returned as `err`. Broker delivery failures are in
 `result.Err`. A nil record returns `ErrNilRecord`; a missing client returns
 `ErrNotConfigured`. An already-canceled context is checked first.
 
+## Queue adapter
+
+The optional `queue` configuration starts a second Franz-Go client in the
+configured consumer group. Auto-commit is disabled. `kafka.Queue()` exposes the
+adapter, but `Configure` never registers it with Gowok's queue registry.
+
+Bind it manually after every successful configuration:
+
+```go
+import (
+	"github.com/gowok/gowok/queue"
+	"github.com/gowok/plugins/kafka"
+)
+
+q, ok := kafka.Queue().Get()
+if !ok {
+	return kafka.ErrNotConfigured
+}
+queue.Register("kafka", q)
+// Or intentionally: queue.Register("default", q)
+```
+
+A named registration such as `"kafka"` leaves the default queue unchanged. The
+registry has no unregister operation. Reconfiguration closes the old adapter
+but does not update existing registrations, so rebind the name to the new
+`kafka.Queue()` value. Until then, the old registration remains and returns
+`queue.ErrClosed`. The same caveat applies after a direct adapter `Close` or a
+package `Close`.
+
+Queue configuration requires a nonblank `group_id` and at least one unique,
+nonblank topic. `offset_reset` accepts `earliest` or `latest`; it applies only
+when the group has no committed offset for a partition. The default is
+`earliest`. `buffer_per_topic` must not be negative; zero selects the default
+bounded buffer of 64 deliveries per topic.
+
+`Enqueue` maps `queue.Message.ID` to the Kafka key, `Payload` to the value, and
+`CreatedAt` to the record timestamp. `Receive` maps these fields back and returns
+an opaque receipt for `Ack`. A nil payload is a Kafka tombstone, not an empty
+message. Kafka headers are lossy through `queue.Message.Headers`: repeated
+headers collapse to the last value for each key, header order is lost, and
+binary header values become Go strings that may not be valid text.
+
+`Ack` synchronously commits the contiguous acknowledged prefix for each
+partition. An out-of-order `Ack` does not commit past an earlier unacknowledged
+delivery; filling the gap advances the frontier. A failed commit leaves the
+receipt retryable. Each advancing `Ack` performs a broker commit, so this
+correctness boundary adds latency and can limit throughput.
+
+`Nack` returns `ErrNackUnsupported`. It neither commits nor requeues the
+delivery, and the receipt remains available for a later `Ack`. Unknown,
+committed, or rebalance-invalidated receipts return `queue.ErrUnknownReceipt`.
+
+Delivery is at-least-once. A crash, lost commit response, rebalance, or retry
+can duplicate a delivery even when the same consumer group is reused. Use
+idempotent processing or application-level deduplication. Kafka preserves
+ordering only within a partition; the adapter provides no global, cross-topic,
+or cross-consumer ordering guarantee.
+
+Consumer-group assignment is asynchronous. Successful configuration means
+both clients answered `Ping`, not that partitions are assigned or caught up.
+`Receive` can block while assignment is pending. Rebalances invalidate receipts
+for partitions this adapter no longer owns.
+
+Stop enqueue, receive, and acknowledgement work before shutdown. Calling the
+adapter's `Close` directly stops its poller, leaves the group, and closes only
+the consumer; the managed producer remains usable. Package `kafka.Close` closes
+the queue adapter first, then flushes or aborts and closes the producer.
+
 ## Flush, Ping, and Close
 
 ```go
@@ -141,9 +217,11 @@ before validating and starting the replacement.
 http://<host>/health/kafka
 ```
 
-The endpoint returns `{"status":"UP"}` when public `Ping` succeeds and
-`{"status":"DOWN"}` otherwise. It remains registered after `Close`, so health
-continues to report `DOWN` until a later successful configuration.
+The endpoint returns `{"status":"UP"}` when the managed producer and, when
+configured, the queue consumer both answer `Ping`; otherwise it returns
+`{"status":"DOWN"}`. Health checks connectivity, not consumer assignment or
+lag. It remains registered after `Close`, so health continues to report `DOWN`
+until a later successful configuration.
 
 ## Ordering and delivery guarantees
 
@@ -179,10 +257,13 @@ The application and deployment must provide:
 - Pre-created topics with suitable partition counts, replication factors, and
   broker settings such as `min.insync.replicas`. Automatic topic creation is
   disabled in the client.
-- Topic ACLs permitting metadata access and record production. Depending on
-  the Kafka version and authorization setup, idempotent production can also
-  require `IDEMPOTENT_WRITE` on the cluster.
+- Topic ACLs permitting metadata access and record production. When the queue
+  adapter is enabled, also permit reads on its configured topics and the group
+  permissions needed to fetch and commit offsets. Exact ACL names depend on
+  the Kafka version and authorizer. Depending on the authorization setup,
+  idempotent production can also require `IDEMPOTENT_WRITE` on the cluster.
 
-This plugin performs no topic administration and creates no topics, queues,
-or schemas. It also does not manage consumer groups, offsets, or consumer
-workers. Consumers are deferred from the v1 managed API.
+This plugin performs no topic administration and creates no topics or schemas.
+Topics must already exist because automatic topic creation is disabled. The
+queue adapter joins only its configured consumer group and commits acknowledged
+offsets; it does not administer groups or run application workers.

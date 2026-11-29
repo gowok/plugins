@@ -46,6 +46,31 @@ func TestDecodeConfigFlatValues(t *testing.T) {
 	}
 }
 
+func TestDecodeConfigQueueValues(t *testing.T) {
+	setKafkaConfig(t, map[string]any{
+		"enabled": true,
+		"brokers": []string{"broker:9092"},
+		"queue": map[string]any{
+			"group_id":         "orders-workers",
+			"topics":           []string{"orders", "payments"},
+			"offset_reset":     "latest",
+			"buffer_per_topic": 32,
+		},
+	})
+
+	got, err := decodeConfig()
+	assertNoKafkaError(t, err)
+	want := &QueueConfig{
+		GroupID:        "orders-workers",
+		Topics:         []string{"orders", "payments"},
+		OffsetReset:    "latest",
+		BufferPerTopic: 32,
+	}
+	if !reflect.DeepEqual(got.Queue, want) {
+		t.Fatalf("decodeConfig().Queue = %#v, want %#v", got.Queue, want)
+	}
+}
+
 func TestDecodeConfigMissing(t *testing.T) {
 	setKafkaConfig(t, nil)
 
@@ -61,6 +86,92 @@ func TestDecodeConfigRejectsInvalidType(t *testing.T) {
 
 	_, err := decodeConfig()
 	assertKafkaErrorContains(t, err, "kafka: decode config")
+}
+
+func TestDecodeConfigRejectsInvalidQueueType(t *testing.T) {
+	setKafkaConfig(t, map[string]any{
+		"enabled": true,
+		"brokers": []string{"broker:9092"},
+		"queue":   map[string]any{"topics": "orders"},
+	})
+
+	_, err := decodeConfig()
+	assertKafkaErrorContains(t, err, "kafka: decode config")
+}
+
+func TestValidateQueueConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  *QueueConfig
+		wantErr string
+	}{
+		{name: "producer only"},
+		{
+			name: "valid defaults",
+			config: &QueueConfig{
+				GroupID: "orders-workers",
+				Topics:  []string{"orders"},
+			},
+		},
+		{
+			name: "valid explicit values",
+			config: &QueueConfig{
+				GroupID:        "orders-workers",
+				Topics:         []string{"orders", "payments"},
+				OffsetReset:    "latest",
+				BufferPerTopic: 1,
+			},
+		},
+		{
+			name:    "missing group ID",
+			config:  &QueueConfig{Topics: []string{"orders"}},
+			wantErr: "kafka: queue group_id is required",
+		},
+		{
+			name:    "blank group ID",
+			config:  &QueueConfig{GroupID: "  ", Topics: []string{"orders"}},
+			wantErr: "kafka: queue group_id is required",
+		},
+		{
+			name:    "missing topics",
+			config:  &QueueConfig{GroupID: "orders-workers"},
+			wantErr: "kafka: queue requires at least one topic",
+		},
+		{
+			name:    "blank topic",
+			config:  &QueueConfig{GroupID: "orders-workers", Topics: []string{"orders", " "}},
+			wantErr: "kafka: queue topic 1 is blank",
+		},
+		{
+			name:    "duplicate topic",
+			config:  &QueueConfig{GroupID: "orders-workers", Topics: []string{"orders", "orders"}},
+			wantErr: `kafka: queue topic "orders" is duplicated`,
+		},
+		{
+			name: "invalid offset reset",
+			config: &QueueConfig{
+				GroupID:     "orders-workers",
+				Topics:      []string{"orders"},
+				OffsetReset: "beginning",
+			},
+			wantErr: "kafka: queue offset_reset must be earliest or latest",
+		},
+		{
+			name: "negative buffer",
+			config: &QueueConfig{
+				GroupID:        "orders-workers",
+				Topics:         []string{"orders"},
+				BufferPerTopic: -1,
+			},
+			wantErr: "kafka: queue buffer_per_topic must be zero or positive",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertKafkaErrorContains(t, validateQueueConfig(tt.config), tt.wantErr)
+		})
+	}
 }
 
 func TestValidateConfig(t *testing.T) {

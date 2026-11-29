@@ -49,6 +49,94 @@ func TestBuildOptions(t *testing.T) {
 	}
 }
 
+func TestBuildConsumerOptions(t *testing.T) {
+	cluster := newKfakeCluster(t, testTopic, "gowok-queue-payments")
+	adapter, err := newQueueAdapter(QueueConfig{
+		GroupID: "orders-workers",
+		Topics:  []string{testTopic, "gowok-queue-payments"},
+	}, nil)
+	assertNoKafkaError(t, err)
+	client := newConsumerOptionsClient(t, Config{
+		Brokers:  cluster.ListenAddrs(),
+		ClientID: "orders",
+		Queue: &QueueConfig{
+			GroupID: "orders-workers",
+			Topics:  []string{testTopic, "gowok-queue-payments"},
+		},
+	}, adapter)
+
+	tests := []optionCase{
+		{name: "seed brokers", option: kgo.SeedBrokers, want: cluster.ListenAddrs()},
+		{name: "consumer client ID", option: kgo.ClientID, want: "orders-queue"},
+		{name: "consumer group", option: kgo.ConsumerGroup, want: "orders-workers"},
+		{
+			name:   "consumer topics",
+			option: kgo.ConsumeTopics,
+			want:   []string{testTopic, "gowok-queue-payments"},
+		},
+		{name: "manual commits", option: kgo.DisableAutoCommit, want: true},
+	}
+	for _, tt := range tests {
+		runOptionCase(t, client, tt)
+	}
+
+	callbacks := []any{
+		kgo.OnPartitionsAssigned,
+		kgo.OnPartitionsRevoked,
+		kgo.OnPartitionsLost,
+	}
+	for _, option := range callbacks {
+		if client.OptValue(option) == nil {
+			t.Fatalf("OptValue(%T) = nil, want rebalance callback", option)
+		}
+	}
+}
+
+func TestBuildConsumerOptionsOffsetReset(t *testing.T) {
+	tests := []struct {
+		name  string
+		reset string
+		want  kgo.Offset
+	}{
+		{name: "default earliest", want: kgo.NewOffset().AtStart()},
+		{name: "explicit earliest", reset: "earliest", want: kgo.NewOffset().AtStart()},
+		{name: "latest", reset: "latest", want: kgo.NewOffset().AtEnd()},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := newKfakeCluster(t, testTopic)
+			adapter, err := newQueueAdapter(QueueConfig{
+				GroupID:     "orders-workers",
+				Topics:      []string{testTopic},
+				OffsetReset: tt.reset,
+			}, nil)
+			assertNoKafkaError(t, err)
+			client := newConsumerOptionsClient(t, Config{
+				Brokers: cluster.ListenAddrs(),
+				Queue: &QueueConfig{
+					GroupID:     "orders-workers",
+					Topics:      []string{testTopic},
+					OffsetReset: tt.reset,
+				},
+			}, adapter)
+
+			got := client.OptValue(kgo.ConsumeResetOffset)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("ConsumeResetOffset = %#v, want %#v", got, tt.want)
+			}
+			if gotID := client.OptValue(kgo.ClientID); gotID != defaultClientID+"-queue" {
+				t.Fatalf("ClientID = %#v, want %q", gotID, defaultClientID+"-queue")
+			}
+		})
+	}
+}
+
+func TestBuildConsumerOptionsRequiresQueue(t *testing.T) {
+	_, err := buildConsumerOptions(Config{Brokers: []string{"broker:9092"}}, nil)
+	assertKafkaErrorContains(t, err, "kafka: queue config is required")
+}
+
 type optionCase struct {
 	name   string
 	option any
@@ -270,6 +358,20 @@ func TestNewSASLMechanismUnsupported(t *testing.T) {
 func newOptionsClient(t *testing.T, config Config) *kgo.Client {
 	t.Helper()
 	opts, err := buildOptions(config)
+	assertNoKafkaError(t, err)
+	client, err := kgo.NewClient(opts...)
+	assertNoKafkaError(t, err)
+	t.Cleanup(client.Close)
+	return client
+}
+
+func newConsumerOptionsClient(
+	t *testing.T,
+	config Config,
+	adapter *queueAdapter,
+) *kgo.Client {
+	t.Helper()
+	opts, err := buildConsumerOptions(config, adapter)
 	assertNoKafkaError(t, err)
 	client, err := kgo.NewClient(opts...)
 	assertNoKafkaError(t, err)

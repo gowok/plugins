@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gowok/gowok"
+	"github.com/gowok/gowok/queue"
 	"github.com/ngamux/ngamux"
 	"github.com/twmb/franz-go/pkg/kfake"
 	kgo "github.com/twmb/franz-go/pkg/kgo"
@@ -24,6 +25,9 @@ const (
 func TestConfigureStartsClient(t *testing.T) {
 	cluster := newKfakeCluster(t, testTopic)
 	setupKafka(t, cluster.ListenAddrs()...)
+	if !gowok.Queue().IsEmpty() {
+		t.Fatal("default queue registry was already populated")
+	}
 
 	assertNoKafkaError(t, configureKafka(t))
 	client := requireKafkaClient(t)
@@ -31,6 +35,120 @@ func TestConfigureStartsClient(t *testing.T) {
 	if client.OptValue(kgo.ClientID) != defaultClientID {
 		t.Fatalf("ClientID = %#v, want %q", client.OptValue(kgo.ClientID), defaultClientID)
 	}
+	if !Queue().IsEmpty() {
+		t.Fatal("producer-only Configure() exposed a queue adapter")
+	}
+	if loadConsumerClient() != nil {
+		t.Fatal("producer-only Configure() started a consumer client")
+	}
+	if !gowok.Queue().IsEmpty() {
+		t.Fatal("Configure() replaced the default queue registration")
+	}
+}
+
+func TestConfigureQueueLifecycleAndManualBinding(t *testing.T) {
+	firstCluster := newKfakeCluster(t, testTopic)
+	secondCluster := newKfakeCluster(t, testTopic)
+	setupKafka(t, firstCluster.ListenAddrs()...)
+	setKafkaConfig(t, queueKafkaConfig(firstCluster.ListenAddrs(), "orders-first", testTopic))
+	assertNoKafkaError(t, configureKafka(t))
+	first := requireKafkaQueue(t)
+	firstAdapter := first.(*queueAdapter)
+	firstProducer := requireKafkaClient(t)
+	firstConsumer := firstAdapter.client
+	assertNoKafkaError(t, Ping(kafkaTestContext(t)))
+	assertNoKafkaError(t, pingManagedClient(kafkaTestContext(t), firstConsumer))
+
+	queue.Register("kafka", first)
+	bound, ok := gowok.Queue("kafka").Get()
+	if !ok || bound != first {
+		t.Fatal("manual queue.Register(\"kafka\", q) did not bind the adapter")
+	}
+	if !gowok.Queue().IsEmpty() {
+		t.Fatal("named queue registration replaced the default queue")
+	}
+
+	setKafkaConfig(t, queueKafkaConfig(secondCluster.ListenAddrs(), "orders-second", testTopic))
+	assertNoKafkaError(t, configureKafka(t))
+	second := requireKafkaQueue(t)
+	if second == first {
+		t.Fatal("Configure() reused the previous queue adapter")
+	}
+	if Queue().IsEmpty() {
+		t.Fatal("Queue() lost the replacement adapter")
+	}
+	assertNativeClientClosed(t, firstProducer)
+	assertNativeClientClosed(t, firstConsumer)
+	_, err := first.Receive(kafkaTestContext(t), testTopic)
+	assertKafkaErrorIs(t, err, queue.ErrClosed)
+
+	bound, ok = gowok.Queue("kafka").Get()
+	if !ok || bound != first {
+		t.Fatal("Configure() rebound the named queue without explicit registration")
+	}
+	_, err = bound.Receive(kafkaTestContext(t), testTopic)
+	assertKafkaErrorIs(t, err, queue.ErrClosed)
+
+	queue.Register("kafka", second)
+	bound, ok = gowok.Queue("kafka").Get()
+	if !ok || bound != second {
+		t.Fatal("explicit rebind did not replace the closed queue registration")
+	}
+	assertNoKafkaError(t, first.Close(kafkaTestContext(t)))
+	current, ok := Queue().Get()
+	if !ok || current != second {
+		t.Fatal("closing the old adapter cleared the current replacement")
+	}
+	assertNoKafkaError(t, pingManagedClient(kafkaTestContext(t), second.(*queueAdapter).client))
+}
+
+func TestConfigureInvalidQueueConfigClosesPreviousQueue(t *testing.T) {
+	cluster := newKfakeCluster(t, testTopic)
+	setupKafka(t, cluster.ListenAddrs()...)
+	setKafkaConfig(t, queueKafkaConfig(cluster.ListenAddrs(), "orders-invalid", testTopic))
+	assertNoKafkaError(t, configureKafka(t))
+	q := requireKafkaQueue(t)
+	adapter := q.(*queueAdapter)
+	producer := requireKafkaClient(t)
+	consumer := adapter.client
+
+	config := queueKafkaConfig(cluster.ListenAddrs(), " ", testTopic)
+	setKafkaConfig(t, config)
+	err := configureKafka(t)
+	assertKafkaErrorContains(t, err, "kafka: queue group_id is required")
+	if !Client().IsEmpty() {
+		t.Fatal("failed reconfiguration left a producer registered")
+	}
+	if !Queue().IsEmpty() {
+		t.Fatal("failed reconfiguration left a queue registered")
+	}
+	assertNativeClientClosed(t, producer)
+	assertNativeClientClosed(t, consumer)
+	_, err = q.Receive(kafkaTestContext(t), testTopic)
+	assertKafkaErrorIs(t, err, queue.ErrClosed)
+}
+
+func TestPackageCloseClosesQueueAndProducer(t *testing.T) {
+	cluster := newKfakeCluster(t, testTopic)
+	setupKafka(t, cluster.ListenAddrs()...)
+	setKafkaConfig(t, queueKafkaConfig(cluster.ListenAddrs(), "orders-package-close", testTopic))
+	assertNoKafkaError(t, configureKafka(t))
+	q := requireKafkaQueue(t)
+	adapter := q.(*queueAdapter)
+	producer := requireKafkaClient(t)
+	consumer := adapter.client
+
+	assertNoKafkaError(t, Close(kafkaTestContext(t)))
+	if !Client().IsEmpty() {
+		t.Fatal("Close() left the producer registered")
+	}
+	if !Queue().IsEmpty() {
+		t.Fatal("Close() left the queue registered")
+	}
+	assertNativeClientClosed(t, producer)
+	assertNativeClientClosed(t, consumer)
+	_, err := q.Receive(kafkaTestContext(t), testTopic)
+	assertKafkaErrorIs(t, err, queue.ErrClosed)
 }
 
 func TestConfigureStartupFailureLeavesNoClient(t *testing.T) {
@@ -269,6 +387,15 @@ func enabledKafkaConfig(brokers ...string) map[string]any {
 	}
 }
 
+func queueKafkaConfig(brokers []string, group string, topics ...string) map[string]any {
+	config := enabledKafkaConfig(brokers...)
+	config["queue"] = map[string]any{
+		"group_id": group,
+		"topics":   topics,
+	}
+	return config
+}
+
 func kafkaTestContext(t *testing.T) context.Context {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
@@ -294,6 +421,15 @@ func requireKafkaClient(t *testing.T) *kgo.Client {
 		t.Fatal("Client() returned no managed client")
 	}
 	return client
+}
+
+func requireKafkaQueue(t *testing.T) queue.Queue {
+	t.Helper()
+	q, ok := Queue().Get()
+	if !ok {
+		t.Fatal("Queue() returned no managed adapter")
+	}
+	return q
 }
 
 func assertNoKafkaError(t *testing.T, err error) {

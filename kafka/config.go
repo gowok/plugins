@@ -12,11 +12,19 @@ import (
 const defaultClientID = "gowok-kafka"
 
 type Config struct {
-	Enabled  bool        `json:"enabled"`
-	Brokers  []string    `json:"brokers"`
-	ClientID string      `json:"client_id,omitempty"`
-	TLS      *TLSConfig  `json:"tls,omitempty"`
-	SASL     *SASLConfig `json:"sasl,omitempty"`
+	Enabled  bool         `json:"enabled"`
+	Brokers  []string     `json:"brokers"`
+	ClientID string       `json:"client_id,omitempty"`
+	TLS      *TLSConfig   `json:"tls,omitempty"`
+	SASL     *SASLConfig  `json:"sasl,omitempty"`
+	Queue    *QueueConfig `json:"queue,omitempty"`
+}
+
+type QueueConfig struct {
+	GroupID        string   `json:"group_id"`
+	Topics         []string `json:"topics"`
+	OffsetReset    string   `json:"offset_reset,omitempty"`
+	BufferPerTopic int      `json:"buffer_per_topic,omitempty"`
 }
 
 type TLSConfig struct {
@@ -50,7 +58,43 @@ func validateConfig(config *Config) error {
 	if err := validateTLSConfig(config.TLS); err != nil {
 		return err
 	}
-	return validateSASLConfig(config.SASL, config.TLS != nil)
+	if err := validateSASLConfig(config.SASL, config.TLS != nil); err != nil {
+		return err
+	}
+	return validateQueueConfig(config.Queue)
+}
+
+func validateQueueConfig(config *QueueConfig) error {
+	if config == nil {
+		return nil
+	}
+	if strings.TrimSpace(config.GroupID) == "" {
+		return errors.New("kafka: queue group_id is required")
+	}
+	if len(config.Topics) == 0 {
+		return errors.New("kafka: queue requires at least one topic")
+	}
+
+	seen := make(map[string]struct{}, len(config.Topics))
+	for index, topic := range config.Topics {
+		if strings.TrimSpace(topic) == "" {
+			return fmt.Errorf("kafka: queue topic %d is blank", index)
+		}
+		if _, ok := seen[topic]; ok {
+			return fmt.Errorf("kafka: queue topic %q is duplicated", topic)
+		}
+		seen[topic] = struct{}{}
+	}
+
+	switch config.OffsetReset {
+	case "", "earliest", "latest":
+	default:
+		return errors.New("kafka: queue offset_reset must be earliest or latest")
+	}
+	if config.BufferPerTopic < 0 {
+		return errors.New("kafka: queue buffer_per_topic must be zero or positive")
+	}
+	return nil
 }
 
 func validateBrokers(brokers []string) error {
