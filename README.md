@@ -7,6 +7,7 @@ Here some of available plugins:
 * [cache](https://github.com/gowok/plugins/tree/master/cache) - High level cache interface with multiple storage support.
 * [fiber](https://github.com/gowok/plugins/tree/master/fiber) - HTTP server library if you won't to use what Gowok has.
 * [gorm](https://github.com/gowok/plugins/tree/master/gorm) - Manage multiple connection of [GORM](https://gorm.io).
+* [kafka](https://github.com/gowok/plugins/tree/master/kafka) - Produce messages to Apache Kafka with managed Franz-Go clients.
 * [mongo](https://github.com/gowok/plugins/tree/master/mongo) - Manage multiple connection of [MongoDB](https://www.mongodb.com)
 * [memcached](https://github.com/gowok/plugins/tree/master/memcached) - Manage multiple connection of [Memcached](https://memcached.org).
 * [openapi](https://github.com/gowok/plugins/tree/master/openapi) - Serving API documentation with [OpenAPI](https://www.openapis.org) standard.
